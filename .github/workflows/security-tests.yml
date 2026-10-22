@@ -1,0 +1,39 @@
+name: Locked offline regression checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.4"
+      - run: uv sync --locked --python 3.13
+      - name: Refuse stale lock and compromised CA roots
+        run: |
+          uv lock --check
+          uv run --locked python - <<'PYCA'
+          import base64, hashlib, re
+          import certifi
+          from pathlib import Path
+          blocked = {
+              '7dd78d5f4f13459a83dff9abbba62edbaf6f2d102bf257fd712f4d9f2746ed8d',
+              'f2edaaff3d9b701fb4d14c9f285f8c0bad90fc3bcc1fa07d47f4718edaba34a5',
+              'd7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4',
+              '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b',
+          }
+          pem = Path(certifi.where()).read_bytes()
+          certs = re.findall(br'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----', pem, re.S)
+          assert len(certs) > 100, 'CA bundle missing or invalid'
+          present = {hashlib.sha256(base64.b64decode(c)).hexdigest() for c in certs}
+          assert not blocked.intersection(present), 'Compromised trust root remains'
+          print('certifi:', certifi.__version__, 'blocked roots absent')
+          PYCA
+      - name: Offline fixture regressions
+        env:
+          UV_OFFLINE: "1"
+        run: uv run --locked pytest -q

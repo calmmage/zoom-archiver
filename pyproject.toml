@@ -19,3 +19,7 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv.exclude-newer-package]
+# Emergency CA snapshot; keep the global release-age policy for all other packages.
+certifi = "2026-10-22"
