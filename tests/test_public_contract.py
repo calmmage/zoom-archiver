@@ -263,3 +263,32 @@ def test_mirror_racing_final_is_never_replaced(archived, tmp_path, monkeypatch):
     partials = list(dest.rglob('*.part'))
     assert len(partials) == 1 and z.sha256(partials[0]) == archive.rows()[0]['sha256']
     assert not list(dest.rglob('manifest.json'))
+
+
+def test_mirror_copies_participant_audio_nested_tracks(tmp_path):
+    root = tmp_path / 'archive'; root.mkdir()
+    dest = tmp_path / 'mirror'; dest.mkdir()
+    meeting = json.loads((FIX / 'inventory.json').read_text())['meetings'][0]
+    data = (FIX / 'recording.bin').read_bytes()
+    meeting = copy.deepcopy(meeting)
+    meeting['participant_audio_files'] = [
+        {
+            'id': 'part-mirror-1',
+            'file_name': 'Audio only - Host',
+            'file_type': 'M4A',
+            'file_extension': 'M4A',
+            'file_size': len(data),
+            'download_url': 'https://zoom.us/rec/download/part-mirror-1',
+            'status': 'completed',
+            'recording_type': 'audio_only',
+        }
+    ]
+    with z.Archive(root, write=True) as archive:
+        archive.upsert([meeting])
+        for row in archive.rows():
+            assert archive.download_one(row, download_client(data=data), disk_usage=roomy) == 'verified'
+        part_target = next(archive.target(r) for r in archive.rows() if r['id'] == 'part-mirror-1')
+        rel = part_target.relative_to(root)
+    assert rel.parent.name == 'participant_audio'
+    assert mirror(root, dest) == dict(ok=2, copied=2, skipped=0, bad=0, unverified=0)
+    assert (dest / rel).is_file() and z.sha256(dest / rel) == z.sha256(root / rel)

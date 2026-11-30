@@ -194,6 +194,25 @@ class ZoomClient:
     def recording_files(self, uuid):
         return self.request('GET', f'/meetings/{meeting_key(uuid)}/recordings').json()
 
+    def recording_settings(self):
+        data = self.request('GET', '/users/' + quote(self.user_id, safe='') + '/settings').json()
+        return data.get('recording', {})
+
+    def past_participants(self, uuid):
+        participants, page, tokens = [], '', set()
+        while True:
+            params = {'page_size': 300}
+            if page:
+                params['next_page_token'] = page
+            data = self.request('GET', f'/past_meetings/{meeting_key(uuid)}/participants', params=params).json()
+            participants.extend(data.get('participants', []))
+            page = data.get('next_page_token', '')
+            if not page:
+                return participants
+            if page in tokens:
+                raise CollectorError('Zoom repeated a pagination token')
+            tokens.add(page)
+
     @contextlib.contextmanager
     def stream(self, url, offset=0):
         headers = {'Authorization': 'Bearer ' + self.token(), 'Accept-Encoding': 'identity'}
@@ -407,6 +426,34 @@ def original_name(file):
     return clean_name(f"{file.get('recording_type', 'recording')}_{file['id']}.{ext.lower()}")
 
 
+def _participant_name(file):
+    if file.get('participant_name'):
+        return str(file['participant_name']).strip()
+    raw = str(file.get('file_name') or '').strip()
+    if raw:
+        stem = Path(raw).stem if Path(raw).suffix.lower() in ('.m4a', '.mp4', '.mp3', '.wav', '.aac') else raw
+        stem = re.sub(r'^Audio only\s*-\s*', '', stem, flags=re.IGNORECASE).strip()
+        if stem:
+            return stem
+    return ''
+
+
+def _meeting_remote_files(meeting):
+    files = [dict(f) for f in meeting.get('recording_files', [])]
+    for p in meeting.get('participant_audio_files', []):
+        entry = dict(p)
+        entry['track_kind'] = 'participant'
+        ext = re.sub(r'[^a-z0-9]+', '', str(entry.get('file_extension') or entry.get('file_type') or 'm4a').lower()) or 'm4a'
+        if not entry.get('file_type'):
+            entry['file_type'] = ext.upper()
+        if entry.get('file_name'):
+            name = clean_name(entry['file_name'])
+            if Path(name).suffix.lower() not in ('.m4a', '.mp4', '.mp3', '.wav', '.aac', '.vtt', '.srt', '.txt', '.json'):
+                entry['file_name'] = f'{name}.{ext}'
+        files.append(entry)
+    return files
+
+
 def publish_exclusive(partial: Path, target: Path, *, expected_size: int, expected_sha256: str):
     """Publish without replacing any destination; retain the verified partial.
 
@@ -492,7 +539,7 @@ class Archive:
                     directory += '_' + hashlib.sha256(uuid.encode()).hexdigest()[:12]
                 self.db.execute('INSERT INTO meetings VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(uuid) DO UPDATE SET id=excluded.id,topic=excluded.topic,start_time=excluded.start_time,duration=excluded.duration,total_size=excluded.total_size,raw_json=excluded.raw_json,seen_at=excluded.seen_at', (uuid,str(m['id']),m.get('topic',''),m['start_time'],m.get('duration'),m.get('total_size'),directory,json.dumps(m,ensure_ascii=False),stamp))
                 seen = set()
-                for f in m.get('recording_files', []):
+                for f in _meeting_remote_files(m):
                     fid = str(f['id']); seen.add(fid)
                     old = self.db.execute('SELECT meeting_uuid FROM files WHERE id=?', (fid,)).fetchone()
                     if old and old['meeting_uuid'] != uuid:
@@ -515,13 +562,21 @@ class Archive:
     def target(self, row):
         if row['path']:
             return self.checked(self.root / row['path'])
-        name = original_name(json.loads(row['raw_json']))
-        if name in ('manifest.json', 'transcripts', 'clips') or name.endswith(('.part', '.lock')):
+        raw = json.loads(row['raw_json'])
+        name = original_name(raw)
+        if name in ('manifest.json', 'transcripts', 'clips', 'participant_audio') or name.endswith(('.part', '.lock')):
             raise CollectorError('source name conflicts with archive metadata')
         directory = self.checked(self.root / row['relative_dir'])
+        if raw.get('track_kind') == 'participant':
+            directory = self.checked(directory / 'participant_audio')
         # Multiple original names remain distinct via a per-file subdirectory.
         peers = self.rows(uuid=row['meeting_uuid'])
-        if sum(original_name(json.loads(p['raw_json'])) == name for p in peers) > 1:
+        same_bucket = [
+            p for p in peers
+            if json.loads(p['raw_json']).get('track_kind') == raw.get('track_kind')
+            and original_name(json.loads(p['raw_json'])) == name
+        ]
+        if len(same_bucket) > 1:
             directory /= clean_name(row['id'])
         return self.checked(directory / name)
 
@@ -529,11 +584,29 @@ class Archive:
         if not self.write:
             return
         m = json.loads(row['meeting_json'])
+        raw = json.loads(row['raw_json'])
         target = self.target(row)
         manifest = self.checked(self.root / row['relative_dir'] / 'manifest.json')
         self.checked(manifest.with_name('manifest.json.lock'))
         self.checked(manifest.with_name('manifest.json.part'))
-        update_manifest(manifest, meeting={'uuid': m['uuid'], 'id': m['id'], 'topic': m.get('topic',''), 'start_time':m['start_time'], 'duration_min':m.get('duration'), 'host_email':m.get('host_email'), 'source':'zoom-cloud'}, file={'name':str(target.relative_to(manifest.parent)), 'file_type':row['file_type'], 'file_size':row['file_size'], 'sha256':row['sha256'], 'status':row['download_status'], 'zoom_status':row['zoom_status'], 'downloaded_at':row['downloaded_at'], 'verified_at':row['verified_at'], 'zoom_file_id':row['id'], 'download_route':'zoom-s2s-api'}, safe_to_trash=False)
+        file_entry = {
+            'name': str(target.relative_to(manifest.parent)),
+            'file_type': row['file_type'],
+            'file_size': row['file_size'],
+            'sha256': row['sha256'],
+            'status': row['download_status'],
+            'zoom_status': row['zoom_status'],
+            'downloaded_at': row['downloaded_at'],
+            'verified_at': row['verified_at'],
+            'zoom_file_id': row['id'],
+            'download_route': 'zoom-s2s-api',
+        }
+        if raw.get('track_kind') == 'participant':
+            file_entry['track_kind'] = 'participant'
+            pname = _participant_name(raw)
+            if pname:
+                file_entry['participant_name'] = pname
+        update_manifest(manifest, meeting={'uuid': m['uuid'], 'id': m['id'], 'topic': m.get('topic',''), 'start_time':m['start_time'], 'duration_min':m.get('duration'), 'host_email':m.get('host_email'), 'source':'zoom-cloud'}, file=file_entry, safe_to_trash=False)
 
     def status(self, fid, status, **values):
         self.require_write()
@@ -725,7 +798,7 @@ class Archive:
             m = matches[0]
             remote = client.recording_files(m['uuid'])
             local = {r['id']:r for r in self.rows(uuid=m['uuid'])}
-            remote_files = remote.get('recording_files', [])
+            remote_files = _meeting_remote_files(remote)
             if not remote_files or {str(f['id']) for f in remote_files} != set(local) or any(f.get('status')!='completed' or f.get('file_size')!=local[str(f['id'])]['file_size'] for f in remote_files):
                 raise CollectorError('Zoom files changed; inventory and download again before trash')
             selected.append(m)
@@ -757,13 +830,21 @@ def execute(command, *, since='90d', limit=5, dry_run=False, download=False, roo
             raise CollectorError('limit must be non-negative')
         if command == 'trash' and not yes:
             raise CollectorError('trash refuses without --yes')
-        if client is None and command in ('inventory', 'download', 'trash'):
+        if client is None and command in ('inventory', 'download', 'trash', 'check-settings'):
             keys = credentials if credentials is not None else key_loader()
             user = (user_id or os.environ.get('ZOOM_USER_ID', 'me')).strip()
-            if command in ('inventory', 'download') and user in ('me', ''):
+            if command in ('inventory', 'download', 'check-settings') and user in ('me', ''):
                 raise CollectorError('S2S requires --user-id or ZOOM_USER_ID (Zoom user ID or email); see README')
             client = client_factory(keys, user_id=user)
         writes = download and not dry_run
+        if command == 'check-settings':
+            rec = client.recording_settings()
+            enabled = rec.get('record_audio_file_each_participant')
+            lines = [f"record_audio_file_each_participant={enabled}"]
+            for key in ('cloud_recording', 'local_recording', 'auto_recording', 'audio_transcript'):
+                if key in rec:
+                    lines.append(f"{key}={rec.get(key)}")
+            return result_factory(True, 1 if enabled else 0, 'ok' if enabled else 'record_audio_file_each_participant disabled', payload={'lines': lines, 'recording': rec, 'record_audio_file_each_participant': enabled})
         if command == 'inventory':
             meetings = client.inventory(since, limit=limit or None)
             if writes:
@@ -840,6 +921,12 @@ for _verb in ('inventory', 'download', 'verify', 'safe-to-trash'):
 @app.command('trash')
 def trash_command(ids: str=typer.Option(...), yes: bool=False, dry_run: bool=False, download: bool=False, root: Path=typer.Option(None), user_id: str=typer.Option(None), since: str='90d', limit: int=5, transcript_marker_dir: Path=typer.Option(None)):
     _cli('trash', since, limit, dry_run, download, root, user_id, ids, yes, transcript_marker_dir)
+
+
+@app.command('check-settings')
+def check_settings_command(user_id: str=typer.Option(None)):
+    """Inspect Zoom user cloud recording settings (per-participant audio status)."""
+    _cli('check-settings', '90d', 0, False, False, None, user_id)
 
 
 @app.command('mirror')

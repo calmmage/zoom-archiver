@@ -536,3 +536,81 @@ def test_completed_silent_transcript_is_valid(tmp_path, meeting):
         payload['text'] = ''
         path.write_text(json.dumps(payload)); path.with_suffix('.md').write_bytes(b'')
         assert len(a.safe_meetings()) == 1
+
+
+def test_participant_audio_files_ingest_download_and_trash_guard(tmp_path, meeting):
+    data = (FIX / 'recording.bin').read_bytes()
+    with_parts = copy.deepcopy(meeting)
+    with_parts['participant_audio_files'] = [
+        {
+            'id': 'part-1',
+            'file_name': 'Audio only - Petr Lavrov',
+            'file_type': 'M4A',
+            'file_extension': 'M4A',
+            'file_size': len(data),
+            'download_url': 'https://zoom.us/rec/download/part-1',
+            'status': 'completed',
+            'recording_type': 'audio_only',
+        },
+        {
+            'id': 'part-2',
+            'file_name': 'Audio only - Dr. Ludmila',
+            'file_type': 'M4A',
+            'file_size': len(data),
+            'download_url': 'https://zoom.us/rec/download/part-2',
+            'status': 'completed',
+            'recording_type': 'audio_only',
+        },
+    ]
+    with seeded(tmp_path, with_parts) as a:
+        rows = a.rows()
+        assert len(rows) == 3
+        for row in rows:
+            assert a.download_one(row, download_client(data=data), disk_usage=roomy) == 'verified'
+        meeting_dir = a.root / rows[0]['relative_dir']
+        assert (meeting_dir / 'participant_audio' / 'Audio only - Petr Lavrov.m4a').is_file()
+        assert (meeting_dir / 'participant_audio' / 'Audio only - Dr. Ludmila.m4a').is_file()
+        # Main folder stays clean of participant audio files.
+        top_audio = [p.name for p in meeting_dir.iterdir() if p.is_file() and p.suffix.lower() in ('.m4a', '.mp4')]
+        assert len(top_audio) == 1
+        manifest = json.loads((meeting_dir / 'manifest.json').read_text())
+        by_id = {f['zoom_file_id']: f for f in manifest['files']}
+        assert by_id['part-1']['track_kind'] == 'participant'
+        assert by_id['part-1']['participant_name'] == 'Petr Lavrov'
+        assert by_id['part-2']['participant_name'] == 'Dr. Ludmila'
+        assert 'track_kind' not in by_id[meeting['recording_files'][0]['id']]
+
+        # Adding an unarchived participant file on Zoom must block trash.
+        transcript_pair(a)
+        stale_remote = copy.deepcopy(with_parts)
+        stale_remote['participant_audio_files'].append({
+            'id': 'part-3', 'file_type': 'M4A', 'file_size': len(data), 'status': 'completed',
+        })
+        class RemoteChanged:
+            def recording_files(self, _):
+                return stale_remote
+        with pytest.raises(z.CollectorError, match='Zoom files changed'):
+            a.trash(RemoteChanged(), [meeting['uuid']], yes=True, dry_run=True)
+
+
+def test_recording_settings_past_participants_and_check_settings():
+    calls = []
+    def handler(req):
+        if req.url.path == '/oauth/token':
+            return httpx.Response(200, json={'access_token': 'tok', 'expires_in': 3600})
+        calls.append(str(req.url))
+        if req.url.path == '/v2/users/u@example.com/settings':
+            return httpx.Response(200, json={'recording': {'cloud_recording': True, 'record_audio_file_each_participant': True}})
+        if req.url.path.startswith('/v2/past_meetings/') and req.url.path.endswith('/participants'):
+            token = req.url.params.get('next_page_token')
+            if not token:
+                return httpx.Response(200, json={'participants': [{'name': 'Petr'}], 'next_page_token': 'p2'})
+            return httpx.Response(200, json={'participants': [{'name': 'Ludmila'}], 'next_page_token': ''})
+        raise AssertionError(f'unexpected path {req.url.path}')
+
+    client = z.ZoomClient(('a', 'b', 'c'), http=httpx.Client(transport=httpx.MockTransport(handler)), sleep=lambda _: None, user_id='u@example.com')
+    assert client.recording_settings()['record_audio_file_each_participant'] is True
+    assert client.past_participants('u/1==') == [{'name': 'Petr'}, {'name': 'Ludmila'}]
+    res = z.execute('check-settings', client=client, user_id='u@example.com')
+    assert res.ok and res.count == 1
+    assert 'record_audio_file_each_participant=True' in res.payload['lines']
