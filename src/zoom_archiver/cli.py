@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Annotated, Callable
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -924,7 +924,7 @@ def trash_command(ids: str=typer.Option(...), yes: bool=False, dry_run: bool=Fal
 
 
 @app.command('check-settings')
-def check_settings_command(user_id: str=typer.Option(None)):
+def check_settings_command(user_id: Annotated[str | None, typer.Option()] = None):
     """Inspect Zoom user cloud recording settings (per-participant audio status)."""
     _cli('check-settings', '90d', 0, False, False, None, user_id)
 

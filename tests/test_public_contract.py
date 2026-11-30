@@ -266,8 +266,10 @@ def test_mirror_racing_final_is_never_replaced(archived, tmp_path, monkeypatch):
 
 
 def test_mirror_copies_participant_audio_nested_tracks(tmp_path):
-    root = tmp_path / 'archive'; root.mkdir()
-    dest = tmp_path / 'mirror'; dest.mkdir()
+    root = tmp_path / 'archive'
+    root.mkdir()
+    dest = tmp_path / 'mirror'
+    dest.mkdir()
     meeting = json.loads((FIX / 'inventory.json').read_text())['meetings'][0]
     data = (FIX / 'recording.bin').read_bytes()
     meeting = copy.deepcopy(meeting)

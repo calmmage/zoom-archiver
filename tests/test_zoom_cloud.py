@@ -612,5 +612,5 @@ def test_recording_settings_past_participants_and_check_settings():
     assert client.recording_settings()['record_audio_file_each_participant'] is True
     assert client.past_participants('u/1==') == [{'name': 'Petr'}, {'name': 'Ludmila'}]
     res = z.execute('check-settings', client=client, user_id='u@example.com')
-    assert res.ok and res.count == 1
+    assert res.ok and res.new_items == 1
     assert 'record_audio_file_each_participant=True' in res.payload['lines']
