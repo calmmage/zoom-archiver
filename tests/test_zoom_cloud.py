@@ -200,6 +200,17 @@ def test_resume_partial(tmp_path,meeting):
         assert p.read_bytes()==(FIX/'recording.bin').read_bytes()
 
 
+def test_complete_partial_without_digest_publishes_without_request(tmp_path,meeting):
+    # 5 Dec 2026: a full-size .part with no saved digest asked Zoom for bytes past the end (HTTP 416).
+    def refuse(request):
+        raise AssertionError('no request for a complete partial')
+    with seeded(tmp_path,meeting) as a:
+        r=a.rows()[0]; p=a.target(r); p.parent.mkdir(parents=True,exist_ok=True)
+        p.with_name(p.name+'.part').write_bytes((FIX/'recording.bin').read_bytes())
+        assert a.download_one(r,client_for(refuse),disk_usage=roomy)=='verified'
+        assert p.read_bytes()==(FIX/'recording.bin').read_bytes()
+
+
 def test_ignored_range_preserves_partial(tmp_path,meeting):
     with seeded(tmp_path,meeting) as a:
         r=a.rows()[0]; p=a.target(r); p.parent.mkdir(parents=True,exist_ok=True)

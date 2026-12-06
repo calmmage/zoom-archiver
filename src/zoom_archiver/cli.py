@@ -648,6 +648,13 @@ class Archive:
             if partial.stat().st_size == expected and row['sha256'] and sha256(partial) == row['sha256']:
                 failure = self._publish(row, partial, target, expected, row['sha256'], disk_usage)
                 return failure or self.verify_one(row)
+            if partial.stat().st_size == expected and expected and not row['sha256']:
+                # Every byte arrived but the run ended before saving the digest. A ranged
+                # resume past the end gets HTTP 416, so hash the partial like a fresh download.
+                digest = sha256(partial)
+                self.status(row['id'], 'downloading', bytes=expected, sha256=digest, downloaded_at=now_iso())
+                failure = self._publish(row, partial, target, expected, digest, disk_usage)
+                return failure or self.verify_one(next(r for r in self.rows() if r['id'] == row['id']))
             for attempt in range(5):
                 offset = partial.stat().st_size
                 try:
